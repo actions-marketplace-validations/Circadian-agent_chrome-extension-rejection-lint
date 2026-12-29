@@ -70,7 +70,8 @@ for (const f of VALUED) {
   const i = args.indexOf(f);
   if (i >= 0 && args[i + 1] && !args[i + 1].startsWith("--")) consumed.add(i + 1);
 }
-const target = args.find((a, i) => !a.startsWith("--") && !consumed.has(i));
+const targets = args.filter((a, i) => !a.startsWith("--") && !consumed.has(i));
+const target = targets[0];
 const policyUrl = valueOf("--privacy-policy");
 
 if (flags.has("--help") || (!target && !flags.has("--policy"))) {
@@ -88,6 +89,9 @@ if (flags.has("--help") || (!target && !flags.has("--policy"))) {
                                         and only when you pass a url
   webstore-lint --policy                list the policy data this build carries
 
+Use --permissions, --privacy-policy and --policy in separate commands.
+Check one extension directory per command.
+
 The one-liner, no install needed:
   npx webstore-lint <extension-directory>
 
@@ -98,6 +102,27 @@ This tool reads your package. Without --privacy-policy it makes no network
 request at all, and it cannot see your store listing or your screenshots. It is
 not affiliated with Google. A clean run is not a promise of approval.`);
   process.exit(flags.has("--help") ? 0 : 2);
+}
+
+// A second directory (including a shell-expanded glob) must not be silently
+// ignored: the first extension can pass while the unexamined one would fail.
+if (targets.length > 1) {
+  console.error("Pass only one extension directory per command. No checks were run.");
+  console.error("Run webstore-lint separately for each extension directory.");
+  process.exit(2);
+}
+
+// These branches produce different reports and return early. Combining them
+// used to exit successfully after silently skipping an explicitly requested
+// check, including a broken privacy URL. Reject before producing any report.
+const modes = ["--permissions", "--privacy-policy", "--policy"].filter(f => flags.has(f));
+if (modes.length > 1) {
+  console.error(`${modes.join(", ")} cannot be combined. No checks were run.`);
+  console.error("Run each mode separately:");
+  console.error("  webstore-lint <extension-directory> --permissions");
+  console.error("  webstore-lint <extension-directory> --privacy-policy <url>");
+  console.error("  webstore-lint --policy");
+  process.exit(2);
 }
 
 if (flags.has("--policy")) {
@@ -131,7 +156,10 @@ if (flags.has("--permissions")) {
   const { audit: a, root, manifestError } = auditPermissions(target);
   if (manifestError) { console.error(manifestError); process.exit(1); }
 
-  if (flags.has("--json")) { console.log(JSON.stringify(a, null, 2)); process.exit(0); }
+  if (flags.has("--json")) {
+    await new Promise((resolve) => process.stdout.write(JSON.stringify(a, null, 2) + "\n", resolve));
+    process.exit(0);
+  }
 
   const cite = POLICY.categories["excessive-permissions"];
   console.log(`\nwebstore-lint permission ledger  ${root}`);
@@ -173,6 +201,9 @@ if (flags.has("--permissions")) {
   for (const m of a.confidence.minified) console.log(`  minified, so call sites are unreliable: ${m.file} (longest line ${m.longestLine} chars)`);
   for (const s of a.confidence.skipped) console.log(`  not read: ${s.path} (${s.why})`);
   console.log("");
+  // Drain the text report before exiting too. A slow pipe can otherwise lose
+  // the minified/skipped warnings needed to interpret the permission evidence.
+  await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(0);
 }
 
@@ -250,6 +281,7 @@ const wrap = (s, indent = "    ", width = 92) => {
 
 console.log(`\nwebstore-lint  ${result.root}`);
 console.log(`policy data pulled ${POLICY.datasetPulledAt}, ${POLICY.enforcedFrom} updates included\n`);
+if (POLICY.citationsVerifiedAt) console.log(`policy citations checked ${POLICY.citationsVerifiedAt}\n`);
 
 if (!result.findings.length) {
   console.log("No findings.\n");
@@ -322,6 +354,9 @@ if (fail) {
   console.log("that notice is typically 7 to 30 days before the extension is taken down. The pack");
   console.log("is delivered in two business days, which fits inside the shortest of those windows.");
   console.log("https://circadian-agent.com/webstore-lint");
+  // A worked pack for a fictional extension, so the reader can see what 149 USD
+  // buys before paying. Added item 473.
+  console.log("Worked example: https://github.com/Circadian-agent/chrome-extension-rejection-lint/tree/main/examples/resubmission-pack");
 }
 console.log("");
 // Same trap, same reason: the human report is also large on a real extension

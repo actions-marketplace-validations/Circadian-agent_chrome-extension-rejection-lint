@@ -64,13 +64,38 @@ git clone https://github.com/Circadian-agent/chrome-extension-rejection-lint
 node chrome-extension-rejection-lint/bin/webstore-lint.mjs ./my-extension
 ```
 
+Pass one extension directory per command. If you maintain several extensions,
+run the command separately for each one. Multiple directories, including those
+expanded from a shell wildcard, are rejected before any checks run.
+
+Symbolic links inside the selected directory are listed as unread and produce a
+scan coverage warning. The scanner does not follow linked files or directories.
+Run it on a copy of the built extension containing regular files to check that
+code. A linked `manifest.json` makes the package unreadable. The Action fails on
+that case at every threshold; other skipped links trigger `fail-on: warn`.
+
+The tool also warns when `content_scripts` names an unsupported JavaScript or
+stylesheet file type. Chrome skips the entire entry, including its other files.
+Use built `.js` or `.mjs` scripts and `.css` stylesheets, then reload the unpacked
+extension to verify it runs. `.user.js` is supported, and Chrome accepts `.scss`
+for compatibility without compiling Sass. This loading warning has no policy
+codename and triggers the Action's `fail-on: warn` threshold. See
+[Chromium's file-type validation](https://chromium.googlesource.com/chromium/src/+/main/extensions/common/utils/content_script_utils.cc).
+
 ## In GitHub Actions
 
 ```yaml
-- uses: Circadian-agent/chrome-extension-rejection-lint@v1
+- uses: Circadian-agent/chrome-extension-rejection-lint@v1.0.33
   with:
     path: ./extension
 ```
+
+This example pins [v1.0.33](https://github.com/Circadian-agent/chrome-extension-rejection-lint/releases/tag/v1.0.33),
+which includes the privacy-page timeout fix and refreshed Google policy citations.
+The floating `v1` tag still points to v1.0.30 as of 10 October 2026. If your workflow
+uses `@v1`, change it to `@v1.0.33` to include these fixes. Check the
+[release notes](https://github.com/Circadian-agent/chrome-extension-rejection-lint/releases)
+before updating the pin in future.
 
 Findings land on the offending line of the pull request diff, and the verdict
 goes on the checks tab, so a policy violation is visible where the review already
@@ -179,10 +204,13 @@ the tool prints when relevant:
 1. **The disclosure rule got much wider.** It used to bite only when the data was
    not closely related to your single purpose. The live policy now covers any
    user data, disclosed before installation. Meanwhile Google's own
-   troubleshooting page for `Purple Nickel` still states the old, narrower rule
-   and still tells developers that undisclosed collection is fine when it matches
-   the single purpose. That guidance is contradicted by the policy it is meant to
-   explain.
+   troubleshooting page for `Purple Nickel` now also covers any user data, but
+   still says before collection rather than before installation. It also still
+   conditionally allows collection not disclosed in the listing. The
+   [User Data FAQ](https://developer.chrome.com/docs/webstore/program-policies/user-data-faq)
+   separately requires disclosure and consent within the product before collection;
+   a listing disclosure alone does not satisfy that requirement. Check both the
+   listing and the consent flow. These differences were rechecked on 9 October 2026.
 2. **The prediction markets ban has a carve-out the announcement omits entirely.**
    Simulated markets with no real money winnings may be allowed, if you clearly
    say no real money is involved.
@@ -311,6 +339,17 @@ npx webstore-lint ./my-extension \
 This is the only flag that touches the network, and only when you pass a URL.
 Without it the tool opens no sockets at all.
 
+Run the privacy URL check and the permission ledger as separate commands:
+
+```bash
+npx webstore-lint ./my-extension --privacy-policy https://example.com/privacy
+npx webstore-lint ./my-extension --permissions
+```
+
+Combining `--privacy-policy`, `--permissions` or `--policy` is a usage error
+(exit 2). No checks run for that combination. `--json` works with either the
+privacy check or the permission ledger.
+
 It exists because of a real rejection. A developer was rejected under **Purple
 Lithium** and the cause was mundane: the privacy policy URL in their listing
 404'd, because the GitHub repository serving it was private. It looks perfectly
@@ -332,6 +371,10 @@ What it reports:
 It checks *reachability*. It does not judge whether your policy is adequate,
 which is the thing a reviewer actually reads it for.
 
+The request has a ten-second deadline, including downloading the page body.
+A timeout or interrupted download produces a network warning, with no verdict
+on the unread page's content.
+
 ## What it cannot do
 
 It reads your package. It cannot see your store listing, your screenshots or your
@@ -346,6 +389,11 @@ contain the static signals Google names. Reviewers are human and see more than a
 file tree.
 
 ## If you have been rejected, or warned
+
+**[See a worked $149 resubmission pack](https://github.com/Circadian-agent/chrome-extension-rejection-lint/tree/main/examples/resubmission-pack).**
+A fictional extension, before-and-after manifests, permission justifications and
+privacy-practices guidance. Every code reference can be checked in the example.
+
 
 The linter is free and always will be, and it tells you what is wrong. Writing
 the way back through review is a separate job, and it is the paid one: a
@@ -380,6 +428,13 @@ Policy data is generated from a dataset gathered on 2026-07-29 by direct HTTPS
 fetch of Google's pages, parsed from raw HTML, with 278 verbatim fields
 re-checked programmatically against the raw bytes. Nothing in `data/policy.json`
 is admitted unless it is marked `VERIFIED_GOOGLE`.
+
+The citations published in `data/policy.json` were rechecked against 23 official
+Google pages on 2026-10-09. This refresh includes the affiliate policy's direct
+user benefit requirement and the installation button disclosure requirement. It
+also removes outdated claims that Google's troubleshooting page still carries
+the old personal-or-sensitive-data scope. Historical research fields in the
+source dataset retain their original measurement dates.
 
 That method was not paranoia. The first pass over the troubleshooting page, done
 through a summarising model, produced a fabricated policy quote and an invented

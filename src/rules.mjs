@@ -18,7 +18,7 @@
 // is worth less than none. When in doubt a rule warns and says what a human
 // must check.
 
-import { grep, grepAcross, grepLarge, largeWindows, isCode, isMarkup, codeView, excerptAround, htmlCommentRanges, insideHtmlComment, offsetOf } from "./scan.mjs";
+import { grep, grepAcross, grepLarge, largeWindows, isCode, isMarkup, codeView, excerptAround, htmlCommentRanges, insideHtmlComment, offsetOf, skippedPath } from "./scan.mjs";
 import {
   MANIFEST_EVIDENCE, PERMISSION_API, NO_NAMESPACE_PERMISSIONS,
   namespaceUsed, looksMinified, looksMinifiedLarge, bareImports,
@@ -128,6 +128,30 @@ function bareOf(files) {
 // reads text files, so an icon that is present would be invisible to the check
 // and would report as missing on every package in the world.
 const norm = (p) => String(p).split(/[\\/]/).join("/").replace(/^\.\//, "").replace(/[?#].*$/, "");
+
+// Chromium validates content-script types from the filename, before reading
+// the resource. A bad type causes the whole content_scripts entry to be skipped.
+// SCSS is explicitly allowed for compatibility; this does not compile Sass.
+// Verified against extensions/common/utils/content_script_utils.cc and
+// net/base/mime_util.cc in Chromium, plus browser probes on 10 October 2026.
+const supportedContentFile = (path, type) =>
+  (type === "js" ? /\.(?:js|mjs)$/i : /\.(?:css|scss)$/i).test(path);
+
+function invalidContentFiles(manifest) {
+  const out = [];
+  const scripts = Array.isArray(manifest?.content_scripts) ? manifest.content_scripts : [];
+  for (const [index, script] of scripts.entries()) {
+    for (const type of ["js", "css"]) {
+      for (const path of Array.isArray(script?.[type]) ? script[type] : []) {
+        if (typeof path === "string" && !supportedContentFile(path, type)) {
+          out.push({ path, key: `content_scripts[${index}].${type}` });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function declaredFiles(manifest) {
   const m = manifest || {};
   const out = [];
@@ -136,8 +160,10 @@ function declaredFiles(manifest) {
   add(m.background?.page, "background.page");
   for (const s of m.background?.scripts || []) add(s, "background.scripts");
   for (const cs of m.content_scripts || []) {
-    for (const j of cs.js || []) add(j, "content_scripts[].js");
-    for (const c of cs.css || []) add(c, "content_scripts[].css");
+    // Unsupported types get their own loading warning. They may exist even
+    // when the scanner does not read that suffix, so do not call them missing.
+    for (const j of cs.js || []) if (supportedContentFile(j, "js")) add(j, "content_scripts[].js");
+    for (const c of cs.css || []) if (supportedContentFile(c, "css")) add(c, "content_scripts[].css");
   }
   add(m.action?.default_popup, "action.default_popup");
   add(m.browser_action?.default_popup, "browser_action.default_popup");
@@ -157,8 +183,8 @@ function declaredFiles(manifest) {
 const missingCache = new WeakMap();
 function missingDeclaredOf(manifest, files, skipped = []) {
   if (missingCache.has(files)) return missingCache.get(files);
-  const present = new Set([...files.map((f) => norm(f.path)), ...skipped.map((s) => norm(s.path))]);
-  const v = declaredFiles(manifest).filter((d) => !present.has(d.path));
+  const present = new Set(files.map((f) => norm(f.path)));
+  const v = declaredFiles(manifest).filter((d) => !present.has(d.path) && !skippedPath(d.path, skipped));
   missingCache.set(files, v);
   return v;
 }
@@ -167,7 +193,40 @@ function missingDeclaredOf(manifest, files, skipped = []) {
 
 export const RULES = [
 
-  // FIRST, BECAUSE IT CHANGES HOW YOU READ EVERY OTHER FINDING. If this fires,
+  {
+    id: "content-script-file-types",
+    run({ manifest }) {
+      const invalid = invalidContentFiles(manifest);
+      if (!invalid.length) return [];
+      return [finding({
+        severity: "warn",
+        title: `${invalid.length} content-script resource(s) have an unsupported file type`,
+        detail: "Chrome skips an entire content_scripts entry when any of its js or css filenames has an unsupported file type. "
+          + "Point js at built .js or .mjs files, and css at .css files, then reload the unpacked extension to verify it runs. "
+          + "The .user.js suffix is supported. Chrome also accepts .scss for compatibility, but does not compile Sass. "
+          + "This is a loading check, not a Chrome Web Store policy violation or a reason to delete permissions.",
+        evidence: invalid.map(d => ({ file: "manifest.json", line: 1, text: `${d.key}: ${d.path}` })),
+      })];
+    },
+  },
+
+  {
+    id: "symbolic-links",
+    run({ skipped = [] }) {
+      const links = skipped.filter(s => s.kind === "symlink");
+      if (!links.length) return [];
+      return [finding({
+        severity: "warn",
+        title: `${links.length} symbolic link(s) were not read; scan coverage is incomplete`,
+        detail: "Linked files and directories are not followed. Their targets may be outside this package or form a cycle. "
+          + "Scan a copy of the built extension containing regular files, then run the checks again. "
+          + "This warning describes a limit of this scan, not a Chrome Web Store policy violation.",
+        evidence: links.map(s => ({ file: s.path, text: s.why })),
+      })];
+    },
+  },
+
+  // This changes how you read every policy finding. If this fires,
   // the directory is not the thing Chrome would review, and every rule that
   // reasons from the ABSENCE of something is unreliable against it.
   //
@@ -1094,7 +1153,7 @@ export const RULES = [
       // someone to go looking by hand for a site the tool already found.
       const streamed = new Set(oversized.filter(isCode).map((o) => o.path));
       const unreadCode = skipped.filter((s) =>
-        /\.(js|mjs|cjs|ts|jsx|tsx|html?)$/i.test(s.path || "") && !streamed.has(s.path));
+        s.kind !== "symlink" && /\.(js|mjs|cjs|ts|jsx|tsx|html?)$/i.test(s.path || "") && !streamed.has(s.path));
       if (unreadCode.length) {
         out.push(finding({
           severity: "warn",
@@ -1194,7 +1253,7 @@ export const RULES = [
       // read.
       const streamed = new Set(largeCode.map((o) => o.path));
       const unread = skipped.filter((s) =>
-        /\.(js|mjs|cjs|ts|jsx|tsx|html?)$/i.test(s.path || "") && !streamed.has(s.path));
+        s.kind === "symlink" || (/\.(js|mjs|cjs|ts|jsx|tsx|html?)$/i.test(s.path || "") && !streamed.has(s.path)));
       // AND THE ONES WE DID READ STILL COUNT TOWARD (2), which is the half that
       // matters. Having read the bytes of a bundle is not having seen the name:
       // over the 82 cached release packages, dropping the unread caveat without
@@ -1211,8 +1270,11 @@ export const RULES = [
       // names dist/background.js and we were linting a folder of seven JSON
       // files - "never used" there is a claim about nothing at all.
       const gone = missingDeclaredOf(manifest, files, skipped);
-      if (unread.length || minified.length || bare.length || gone.length) {
-        const why = gone.length
+      const invalidTypes = invalidContentFiles(manifest);
+      if (unread.length || minified.length || bare.length || gone.length || invalidTypes.length) {
+        const why = invalidTypes.length
+          ? `a content_scripts entry has an unsupported file type (${invalidTypes[0].path}); fix that loading error before deciding whether these permissions are unused`
+          : gone.length
           ? `manifest.json names ${gone.length} file(s) that are not in this directory (${gone[0].key}: ${gone[0].path}), so the code that uses these permissions is not here to be read`
           : unread.length
           ? `${unread.length} code file(s) in this package were not read (${unread[0].path}: ${unread[0].why}), so this scan did not see all of your code`
@@ -1744,7 +1806,10 @@ export const RULES = [
         detail:
           "This changed on 1 August 2026 and the change is easy to miss. The old rule only bit when the data was " +
           "NOT closely related to the extension's single purpose. The live policy now covers ANY user data. " +
-          "The disclosure lives in your store listing, which this tool cannot see, so verify it yourself. " +
+          "Verify the store listing and consent flow against the live policy. Google's User Data FAQ also " +
+          "requires prominent disclosure and consent within the product before collection; a listing or " +
+          "privacy policy alone does not satisfy that requirement. See " +
+          "https://developer.chrome.com/docs/webstore/program-policies/user-data-faq. " +
           "READ THE WARNING BELOW ABOUT GOOGLE'S OWN TROUBLESHOOTING PAGE.",
         evidence: [
           ...dataPerms.map((p) => ({ file: "manifest.json", line: 1, text: `"${p}"` })),
